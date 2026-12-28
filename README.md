@@ -66,10 +66,10 @@ nudging it, so the result is a lot like a real Ouija board.
 ./package.sh    # universal build + dist/DualCursor-<version>.dmg to share
 ```
 
-`build.sh` signs with a self-signed code-signing certificate named "DualCursor Local Signing" if
-your keychain has one, and macOS then keeps the two permissions across rebuilds. Otherwise, and
-always for `package.sh`, signing is ad-hoc: each build looks like a new app to macOS, so you'll
-need to re-grant the two permissions. Shared copies need "Open Anyway" once (see
+Both sign with a self-signed code-signing certificate named "DualCursor Local Signing" from your
+keychain, so macOS keeps the two permissions across builds and upgrades. Releases must always use
+the same certificate. Without it, `package.sh` stops and `build.sh` signs ad-hoc, which makes each
+build look like a new app, so you'll need to re-grant the permissions. Shared copies need "Open Anyway" once (see
 [INSTALL.md](INSTALL.md)).
 
 After publishing a new release, update `version` and `sha256` in
