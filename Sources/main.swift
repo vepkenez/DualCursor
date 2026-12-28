@@ -35,7 +35,6 @@ final class DualCursor {
     var enabled = true
     var tap: CFMachPort?
     var hid: IOHIDManager?
-    var onChange: (() -> Void)?
     var lastLocation: CGPoint?   // where the previous pointer event put the cursor
 
     // How recent HID activity must be to be attributed to a pointer event.
@@ -43,6 +42,75 @@ final class DualCursor {
     let touchWindow: TimeInterval = 0.25
 
     var activeName: String? { activeKey.flatMap { devices[$0]?.name } }
+
+    // MARK: Input thread
+
+    // Every pointer event waits for our tap before any app sees it, so a late wake-up here is
+    // cursor lag everywhere. All input work, and all state in this class, therefore lives on a
+    // realtime thread of its own; the main thread only runs the menu and goes through `sync`.
+    private var inputLoop: CFRunLoop!
+    private var activity: NSObjectProtocol?
+
+    init() {
+        // Opt out of App Nap and timer throttling, which hit apps without visible windows.
+        activity = ProcessInfo.processInfo.beginActivity(
+            options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
+            reason: "Handling pointer events")
+        let ready = DispatchSemaphore(value: 0)
+        let thread = Thread { [unowned self] in
+            makeRealtime()
+            inputLoop = CFRunLoopGetCurrent()
+            RunLoop.current.add(Port(), forMode: .common)  // keeps the loop alive when idle
+            ready.signal()
+            while true { CFRunLoopRunInMode(.defaultMode, .greatestFiniteMagnitude, false) }
+        }
+        thread.name = "DualCursor input"
+        thread.qualityOfService = .userInteractive
+        thread.start()
+        ready.wait()
+    }
+
+    private func makeRealtime() {
+        var tb = mach_timebase_info_data_t()
+        mach_timebase_info(&tb)
+        func ticks(ms: Double) -> UInt32 { UInt32(ms * 1e6 * Double(tb.denom) / Double(tb.numer)) }
+        var policy = thread_time_constraint_policy(
+            period: 0, computation: ticks(ms: 0.5), constraint: ticks(ms: 2), preemptible: 1)
+        let count = mach_msg_type_number_t(
+            MemoryLayout<thread_time_constraint_policy>.size / MemoryLayout<integer_t>.size)
+        let result = withUnsafeMutablePointer(to: &policy) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                thread_policy_set(pthread_mach_thread_np(pthread_self()),
+                                  thread_policy_flavor_t(THREAD_TIME_CONSTRAINT_POLICY), $0, count)
+            }
+        }
+        log("realtime input thread -> \(result == KERN_SUCCESS ? "ok" : "failed (\(result))")")
+    }
+
+    /// Runs `work` on the input thread and waits for its result. Call from the main thread only.
+    func sync<T>(_ work: @escaping () -> T) -> T {
+        var result: T!
+        let done = DispatchSemaphore(value: 0)
+        CFRunLoopPerformBlock(inputLoop, CFRunLoopMode.commonModes.rawValue) {
+            result = work()
+            done.signal()
+        }
+        CFRunLoopWakeUp(inputLoop)
+        done.wait()
+        return result
+    }
+
+    // With --log: how old pointer events are by the time they reach us.
+    private var ages: [Double] = []
+    private func recordAge(_ event: CGEvent) {
+        let now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+        guard event.timestamp > 0, now > event.timestamp else { return }
+        ages.append(Double(now - event.timestamp) / 1e6)
+        guard ages.count == 500 else { return }
+        ages.sort()
+        log(String(format: "event age ms: median %.2f, p99 %.2f, max %.2f", ages[250], ages[495], ages[499]))
+        ages.removeAll(keepingCapacity: true)
+    }
 
     // MARK: HID
 
@@ -62,9 +130,11 @@ final class DualCursor {
             let me = Unmanaged<DualCursor>.fromOpaque(ctx!).takeUnretainedValue()
             let d = me.device(for: device)
             log("device attached: \(d.name) [\(d.key)]")
-            me.onChange?()
         }, ctx)
-        IOHIDManagerScheduleWithRunLoop(manager, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue)
+        IOHIDManagerRegisterDeviceRemovalCallback(manager, { ctx, _, _, device in
+            Unmanaged<DualCursor>.fromOpaque(ctx!).takeUnretainedValue().known[device] = nil
+        }, ctx)
+        IOHIDManagerScheduleWithRunLoop(manager, inputLoop, CFRunLoopMode.commonModes.rawValue)
         let result = IOHIDManagerOpen(manager, IOOptionBits(kIOHIDOptionsTypeNone))
         log("IOHIDManagerOpen -> \(result == kIOReturnSuccess ? "ok" : String(format: "0x%08x", result))")
         hid = manager
@@ -77,6 +147,16 @@ final class DualCursor {
     /// One logical device per vendor/product/name, so a trackpad's several HID interfaces
     /// (mouse-compatible + digitizer) count as the same device.
     func device(for d: IOHIDDevice) -> Device {
+        if let hit = known[d] { return hit }
+        let dev = lookUp(d)
+        known[d] = dev
+        return dev
+    }
+
+    // Reading the properties is slow and input values arrive by the thousand, so do it once.
+    private var known: [IOHIDDevice: Device] = [:]
+
+    private func lookUp(_ d: IOHIDDevice) -> Device {
         let vendor = prop(d, kIOHIDVendorIDKey) as? Int ?? 0
         let product = prop(d, kIOHIDProductIDKey) as? Int ?? 0
         let name = prop(d, kIOHIDProductKey) as? String ?? "Unknown device"
@@ -138,12 +218,14 @@ final class DualCursor {
             tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
             eventsOfInterest: mask,
             callback: { _, type, event, ctx in
-                Unmanaged<DualCursor>.fromOpaque(ctx!).takeUnretainedValue().handleEvent(type, event)
+                let me = Unmanaged<DualCursor>.fromOpaque(ctx!).takeUnretainedValue()
+                if verbose { me.recordAge(event) }
+                return me.handleEvent(type, event)
             },
             userInfo: ctx)
         else { return false }
         let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, port, 0)
-        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+        CFRunLoopAddSource(inputLoop, source, .commonModes)
         CGEvent.tapEnable(tap: port, enable: true)
         tap = port
         log("event tap started")
@@ -181,7 +263,6 @@ final class DualCursor {
 
         let previous = activeName ?? "none"
         activeKey = src.key
-        defer { onChange?() }
 
         // Mid-drag, a jump would drag whatever is being held (or spin a game camera): just
         // hand the cursor over where it is.
@@ -224,7 +305,8 @@ final class DualCursor {
             forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
         ) { [weak self] note in
             let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
-            self?.frontmostBundleID = app?.bundleIdentifier
+            let id = app?.bundleIdentifier
+            self?.sync { self?.frontmostBundleID = id }
         }
     }
 
@@ -236,7 +318,6 @@ final class DualCursor {
 
     func forgetPositions() {
         saved.removeAll()
-        onChange?()
     }
 }
 
@@ -260,17 +341,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         _ = AXIsProcessTrustedWithOptions(opts)
 
         dc.watchFrontmostApp()
-        dc.startHID()
-        if !dc.startTap() {
+        dc.sync { self.dc.startHID() }
+        if !dc.sync({ self.dc.startTap() }) {
             log("event tap not available yet (grant Accessibility); retrying every 2s")
             retryTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] t in
                 guard let self else { return }
-                if self.dc.startTap() {
-                    t.invalidate()
+                let started = self.dc.sync { () -> Bool in
+                    guard self.dc.startTap() else { return false }
                     // HID access may also just have been granted; reopen to be safe.
                     if let hid = self.dc.hid { IOHIDManagerClose(hid, IOOptionBits(kIOHIDOptionsTypeNone)) }
                     self.dc.startHID()
+                    return true
                 }
+                if started { t.invalidate() }
             }
         }
     }
@@ -288,20 +371,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             menu.addItem(.separator())
         }
 
-        menu.addItem(disabled("Active: \(dc.activeName ?? "—")"))
-        let names = dc.devices.values.map(\.name).sorted()
-        if !names.isEmpty {
+        let (active, devices) = dc.sync { [dc] in
+            (dc.activeName, dc.devices.values.map { (name: $0.name, saved: dc.saved[$0.key] != nil) })
+        }
+        menu.addItem(disabled("Active: \(active ?? "—")"))
+        if !devices.isEmpty {
             menu.addItem(disabled("Devices:"))
-            for d in dc.devices.values.sorted(by: { $0.name < $1.name }) {
-                let mark = dc.saved[d.key] != nil ? "  • " : "    "
-                menu.addItem(disabled(mark + d.name))
+            for d in devices.sorted(by: { $0.name < $1.name }) {
+                menu.addItem(disabled((d.saved ? "  • " : "    ") + d.name))
             }
         }
         menu.addItem(.separator())
 
         let toggle = menu.addItem(withTitle: "Enabled", action: #selector(toggleEnabled), keyEquivalent: "")
         toggle.target = self
-        toggle.state = dc.enabled ? .on : .off
+        toggle.state = dc.sync({ self.dc.enabled }) ? .on : .off
 
         menu.addItem(pauseMenu())
 
@@ -327,12 +411,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let parent = NSMenuItem(title: "Pause In", action: nil, keyEquivalent: "")
         let sub = NSMenu()
         var names: [String: String] = [:]
+        let paused = dc.sync { self.dc.pausedBundleIDs }
         for app in NSWorkspace.shared.runningApplications where app.activationPolicy == .regular {
             if let id = app.bundleIdentifier, id != Bundle.main.bundleIdentifier {
                 names[id] = app.localizedName ?? id
             }
         }
-        for id in dc.pausedBundleIDs where names[id] == nil {
+        for id in paused where names[id] == nil {
             names[id] = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id)
                 .map { FileManager.default.displayName(atPath: $0.path) } ?? id
         }
@@ -340,20 +425,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let i = sub.addItem(withTitle: name, action: #selector(togglePaused(_:)), keyEquivalent: "")
             i.target = self
             i.representedObject = id
-            i.state = dc.pausedBundleIDs.contains(id) ? .on : .off
+            i.state = paused.contains(id) ? .on : .off
         }
         parent.submenu = sub
-        if !dc.pausedBundleIDs.isEmpty { parent.title = "Pause In (\(dc.pausedBundleIDs.count))" }
+        if !paused.isEmpty { parent.title = "Pause In (\(paused.count))" }
         return parent
     }
 
     @objc func togglePaused(_ sender: NSMenuItem) {
         guard let id = sender.representedObject as? String else { return }
-        if dc.pausedBundleIDs.contains(id) { dc.pausedBundleIDs.remove(id) } else { dc.pausedBundleIDs.insert(id) }
+        dc.sync { [dc] in
+            if dc.pausedBundleIDs.remove(id) == nil { dc.pausedBundleIDs.insert(id) }
+        }
     }
 
-    @objc func toggleEnabled() { dc.enabled.toggle() }
-    @objc func forget() { dc.forgetPositions() }
+    @objc func toggleEnabled() { dc.sync { self.dc.enabled.toggle() } }
+    @objc func forget() { dc.sync { self.dc.forgetPositions() } }
 
     @objc func toggleLogin() {
         do {
