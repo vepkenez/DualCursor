@@ -8,6 +8,11 @@
 //     one we last saw, we save the cursor position for the old device and warp the cursor to
 //     the new device's saved position.
 //
+// Two processes: the menu-bar app, and an engine it starts (this same executable with
+// `--engine`) that does all of the above. While a game is in front, macOS puts menu-bar apps in
+// a background role and throttles them, which showed up as cursor lag; no opt-out helped, but a
+// plain child process isn't affected. The engine uses the permissions granted to the app.
+//
 // Needs: Input Monitoring (for IOHIDManager) and Accessibility (for the event tap).
 // Run `DualCursor.app/Contents/MacOS/DualCursor --log` from a terminal to see what it detects.
 
@@ -17,8 +22,25 @@ import ServiceManagement
 
 let verbose = CommandLine.arguments.contains("--log")
 func log(_ s: @autoclosure () -> String) {
-    if verbose { print(s()) }
+    if verbose { FileHandle.standardError.write(Data((s() + "\n").utf8)) }
 }
+
+/// App -> engine, one JSON object per line on the engine's stdin.
+struct Command: Codable {
+    var enabled = true
+    var forget = false
+}
+
+/// Engine -> app, one JSON object per line on the engine's stdout.
+struct Status: Codable {
+    struct Entry: Codable { var name: String; var saved: Bool }
+    var active: String?
+    var devices: [Entry] = []
+}
+
+func jsonLine<T: Encodable>(_ value: T) -> Data { try! JSONEncoder().encode(value) + Data("\n".utf8) }
+
+// MARK: Engine
 
 final class Device {
     let key: String
@@ -47,15 +69,10 @@ final class DualCursor {
 
     // Every pointer event waits for our tap before any app sees it, so a late wake-up here is
     // cursor lag everywhere. All input work, and all state in this class, therefore lives on a
-    // realtime thread of its own; the main thread only runs the menu and goes through `sync`.
+    // realtime thread of its own; other threads go through `perform`.
     private var inputLoop: CFRunLoop!
-    private var activity: NSObjectProtocol?
 
     init() {
-        // Opt out of App Nap and timer throttling, which hit apps without visible windows.
-        activity = ProcessInfo.processInfo.beginActivity(
-            options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
-            reason: "Handling pointer events")
         let ready = DispatchSemaphore(value: 0)
         let thread = Thread { [unowned self] in
             makeRealtime()
@@ -87,29 +104,62 @@ final class DualCursor {
         log("realtime input thread -> \(result == KERN_SUCCESS ? "ok" : "failed (\(result))")")
     }
 
-    /// Runs `work` on the input thread and waits for its result. Call from the main thread only.
-    func sync<T>(_ work: @escaping () -> T) -> T {
-        var result: T!
-        let done = DispatchSemaphore(value: 0)
-        CFRunLoopPerformBlock(inputLoop, CFRunLoopMode.commonModes.rawValue) {
-            result = work()
-            done.signal()
-        }
+    func perform(_ work: @escaping () -> Void) {
+        CFRunLoopPerformBlock(inputLoop, CFRunLoopMode.commonModes.rawValue, work)
         CFRunLoopWakeUp(inputLoop)
-        done.wait()
-        return result
     }
 
-    // With --log: how old pointer events are by the time they reach us.
-    private var ages: [Double] = []
-    private func recordAge(_ event: CGEvent) {
-        let now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
-        guard event.timestamp > 0, now > event.timestamp else { return }
-        ages.append(Double(now - event.timestamp) / 1e6)
+    // Written from a queue of its own, so a slow reader can't hold up input.
+    private let statusQueue = DispatchQueue(label: "status")
+    private func reportStatus() {
+        let status = Status(active: activeName, devices: devices.values.map {
+            Status.Entry(name: $0.name, saved: saved[$0.key] != nil)
+        })
+        statusQueue.async { FileHandle.standardOutput.write(jsonLine(status)) }
+    }
+
+    /// Input thread only. Keeps retrying the event tap until Accessibility is granted.
+    func start() {
+        startHID()
+        if startTap() { return }
+        log("event tap not available yet (grant Accessibility); retrying every 2s")
+        let timer = CFRunLoopTimerCreateWithHandler(nil, CFAbsoluteTimeGetCurrent() + 2, 2, 0, 0) { [unowned self] t in
+            guard startTap() else { return }
+            CFRunLoopTimerInvalidate(t)
+            // HID access may also just have been granted; reopen to be safe.
+            if let hid { IOHIDManagerClose(hid, IOOptionBits(kIOHIDOptionsTypeNone)) }
+            startHID()
+        }
+        CFRunLoopAddTimer(inputLoop, timer, .commonModes)
+    }
+
+    // With --log: how old raw input and pointer events are when they reach us, and how long we
+    // hold each pointer event. Old pointer events next to fresh raw input mean the delay
+    // happened before our tap, not on this thread.
+    private var hidAges: [Double] = [], ages: [Double] = [], holds: [Double] = []
+
+    private func nowMs() -> Double { Double(clock_gettime_nsec_np(CLOCK_UPTIME_RAW)) / 1e6 }
+
+    private static let msPerTick: Double = {
+        var tb = mach_timebase_info_data_t()
+        mach_timebase_info(&tb)
+        return Double(tb.numer) / Double(tb.denom) / 1e6
+    }()
+
+    private func recordStats(age: Double, hold: Double) {
+        ages.append(age)
+        holds.append(hold)
         guard ages.count == 500 else { return }
-        ages.sort()
-        log(String(format: "event age ms: median %.2f, p99 %.2f, max %.2f", ages[250], ages[495], ages[499]))
+        func summary(_ v: [Double]) -> String {
+            guard !v.isEmpty else { return "none" }
+            let s = v.sorted()
+            return String(format: "%.2f/%.2f/%.2f", s[s.count / 2], s[s.count * 99 / 100], s[s.count - 1])
+        }
+        log("\(Date().formatted(date: .omitted, time: .standard)) ms median/p99/max: "
+            + "raw motion age \(summary(hidAges)), event age \(summary(ages)), held \(summary(holds))")
+        hidAges.removeAll(keepingCapacity: true)
         ages.removeAll(keepingCapacity: true)
+        holds.removeAll(keepingCapacity: true)
     }
 
     // MARK: HID
@@ -130,6 +180,7 @@ final class DualCursor {
             let me = Unmanaged<DualCursor>.fromOpaque(ctx!).takeUnretainedValue()
             let d = me.device(for: device)
             log("device attached: \(d.name) [\(d.key)]")
+            me.reportStatus()
         }, ctx)
         IOHIDManagerRegisterDeviceRemovalCallback(manager, { ctx, _, _, device in
             Unmanaged<DualCursor>.fromOpaque(ctx!).takeUnretainedValue().known[device] = nil
@@ -178,7 +229,12 @@ final class DualCursor {
         switch page {
         case kHIDPage_GenericDesktop where usage == kHIDUsage_GD_X || usage == kHIDUsage_GD_Y:
             if IOHIDElementIsRelative(element) {
-                if v != 0 { dev.lastMotion = now }
+                if v != 0 {
+                    dev.lastMotion = now
+                    if verbose, hidAges.count < 100_000 {
+                        hidAges.append(nowMs() - Double(IOHIDValueGetTimeStamp(value)) * Self.msPerTick)
+                    }
+                }
             } else {
                 dev.lastTouch = now
             }
@@ -219,7 +275,10 @@ final class DualCursor {
             eventsOfInterest: mask,
             callback: { _, type, event, ctx in
                 let me = Unmanaged<DualCursor>.fromOpaque(ctx!).takeUnretainedValue()
-                if verbose { me.recordAge(event) }
+                guard verbose else { return me.handleEvent(type, event) }
+                let start = me.nowMs()
+                let age = start - Double(event.timestamp) / 1e6
+                defer { me.recordStats(age: age, hold: me.nowMs() - start) }
                 return me.handleEvent(type, event)
             },
             userInfo: ctx)
@@ -237,7 +296,7 @@ final class DualCursor {
             if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
             return Unmanaged.passUnretained(event)
         }
-        guard enabled, !isPausedForFrontmostApp() else { return Unmanaged.passUnretained(event) }
+        guard enabled else { return Unmanaged.passUnretained(event) }
 
         let isMove = type == .mouseMoved || type == .leftMouseDragged
             || type == .rightMouseDragged || type == .otherMouseDragged
@@ -263,6 +322,7 @@ final class DualCursor {
 
         let previous = activeName ?? "none"
         activeKey = src.key
+        defer { reportStatus() }
 
         // Mid-drag, a jump would drag whatever is being held (or spin a game camera): just
         // hand the cursor over where it is.
@@ -287,29 +347,6 @@ final class DualCursor {
         return Unmanaged.passUnretained(event)
     }
 
-    // MARK: Paused apps
-
-    static let pausedAppsKey = "pausedBundleIDs"
-    var pausedBundleIDs: Set<String> = Set(UserDefaults.standard.stringArray(forKey: pausedAppsKey) ?? []) {
-        didSet { UserDefaults.standard.set(pausedBundleIDs.sorted(), forKey: Self.pausedAppsKey) }
-    }
-    var frontmostBundleID: String? = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
-
-    func isPausedForFrontmostApp() -> Bool {
-        guard let id = frontmostBundleID else { return false }
-        return pausedBundleIDs.contains(id)
-    }
-
-    func watchFrontmostApp() {
-        NSWorkspace.shared.notificationCenter.addObserver(
-            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
-        ) { [weak self] note in
-            let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
-            let id = app?.bundleIdentifier
-            self?.sync { self?.frontmostBundleID = id }
-        }
-    }
-
     func isOnScreen(_ p: CGPoint) -> Bool {
         var count: UInt32 = 0
         CGGetDisplaysWithPoint(p, 0, nil, &count)
@@ -318,15 +355,104 @@ final class DualCursor {
 
     func forgetPositions() {
         saved.removeAll()
+        reportStatus()
+    }
+}
+
+func runEngine() -> Never {
+    signal(SIGPIPE, SIG_IGN)
+    let dc = DualCursor()
+    dc.perform { dc.start() }
+    // The app's end of the pipe closes when it quits or dies, which ends this loop too.
+    while let line = readLine() {
+        guard let command = try? JSONDecoder().decode(Command.self, from: Data(line.utf8)) else { continue }
+        dc.perform {
+            dc.enabled = command.enabled
+            if command.forget { dc.forgetPositions() }
+        }
+    }
+    exit(0)
+}
+
+// MARK: Engine client
+
+/// Runs the engine process and mirrors its state for the menu. Main thread only.
+final class Engine {
+    private(set) var status = Status()
+    var enabled = true { didSet { send() } }
+    private var process: Process?
+    private var input: FileHandle?
+    private var buffer = Data()
+
+    static let pausedAppsKey = "pausedBundleIDs"
+    var pausedBundleIDs = Set(UserDefaults.standard.stringArray(forKey: pausedAppsKey) ?? []) {
+        didSet {
+            UserDefaults.standard.set(pausedBundleIDs.sorted(), forKey: Self.pausedAppsKey)
+            send()
+        }
+    }
+    private var frontmostBundleID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+
+    init() {
+        signal(SIGPIPE, SIG_IGN)
+        NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
+        ) { [weak self] note in
+            let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            self?.frontmostBundleID = app?.bundleIdentifier
+            self?.send()
+        }
+    }
+
+    func start() {
+        let p = Process(), toEngine = Pipe(), fromEngine = Pipe()
+        p.executableURL = Bundle.main.executableURL
+        p.arguments = ["--engine"] + (verbose ? ["--log"] : [])
+        p.standardInput = toEngine
+        p.standardOutput = fromEngine
+        // --log output goes to our stdout. Duplicated, because Process sets up the child's fd 1
+        // first and would then take fd 1 to mean the status pipe.
+        p.standardError = FileHandle(fileDescriptor: dup(STDOUT_FILENO), closeOnDealloc: true)
+        p.terminationHandler = { [weak self] _ in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
+                log("engine stopped; restarting it")
+                self?.start()
+            }
+        }
+        fromEngine.fileHandleForReading.readabilityHandler = { [weak self] h in
+            let data = h.availableData
+            if data.isEmpty { h.readabilityHandler = nil }
+            DispatchQueue.main.async { self?.receive(data) }
+        }
+        buffer.removeAll()
+        status = Status()
+        do { try p.run() } catch { return log("could not start the engine: \(error)") }
+        process = p
+        input = toEngine.fileHandleForWriting
+        send()
+    }
+
+    func forgetPositions() { send(forget: true) }
+
+    private func send(forget: Bool = false) {
+        let paused = frontmostBundleID.map(pausedBundleIDs.contains) ?? false
+        try? input?.write(contentsOf: jsonLine(Command(enabled: enabled && !paused, forget: forget)))
+    }
+
+    private func receive(_ data: Data) {
+        buffer.append(data)
+        while let end = buffer.firstIndex(of: UInt8(ascii: "\n")) {
+            if let s = try? JSONDecoder().decode(Status.self, from: buffer[..<end]) { status = s }
+            buffer.removeSubrange(...end)
+        }
     }
 }
 
 // MARK: Menu bar app
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
-    let dc = DualCursor()
+    let engine = Engine()
     var item: NSStatusItem!
-    var retryTimer: Timer?
 
     func applicationDidFinishLaunching(_ note: Notification) {
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
@@ -340,22 +466,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
         _ = AXIsProcessTrustedWithOptions(opts)
 
-        dc.watchFrontmostApp()
-        dc.sync { self.dc.startHID() }
-        if !dc.sync({ self.dc.startTap() }) {
-            log("event tap not available yet (grant Accessibility); retrying every 2s")
-            retryTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] t in
-                guard let self else { return }
-                let started = self.dc.sync { () -> Bool in
-                    guard self.dc.startTap() else { return false }
-                    // HID access may also just have been granted; reopen to be safe.
-                    if let hid = self.dc.hid { IOHIDManagerClose(hid, IOOptionBits(kIOHIDOptionsTypeNone)) }
-                    self.dc.startHID()
-                    return true
-                }
-                if started { t.invalidate() }
-            }
-        }
+        engine.start()
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
@@ -371,9 +482,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             menu.addItem(.separator())
         }
 
-        let (active, devices) = dc.sync { [dc] in
-            (dc.activeName, dc.devices.values.map { (name: $0.name, saved: dc.saved[$0.key] != nil) })
-        }
+        let (active, devices) = (engine.status.active, engine.status.devices)
         menu.addItem(disabled("Active: \(active ?? "—")"))
         if !devices.isEmpty {
             menu.addItem(disabled("Devices:"))
@@ -385,7 +494,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         let toggle = menu.addItem(withTitle: "Enabled", action: #selector(toggleEnabled), keyEquivalent: "")
         toggle.target = self
-        toggle.state = dc.sync({ self.dc.enabled }) ? .on : .off
+        toggle.state = engine.enabled ? .on : .off
 
         menu.addItem(pauseMenu())
 
@@ -411,7 +520,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let parent = NSMenuItem(title: "Pause In", action: nil, keyEquivalent: "")
         let sub = NSMenu()
         var names: [String: String] = [:]
-        let paused = dc.sync { self.dc.pausedBundleIDs }
+        let paused = engine.pausedBundleIDs
         for app in NSWorkspace.shared.runningApplications where app.activationPolicy == .regular {
             if let id = app.bundleIdentifier, id != Bundle.main.bundleIdentifier {
                 names[id] = app.localizedName ?? id
@@ -434,13 +543,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc func togglePaused(_ sender: NSMenuItem) {
         guard let id = sender.representedObject as? String else { return }
-        dc.sync { [dc] in
-            if dc.pausedBundleIDs.remove(id) == nil { dc.pausedBundleIDs.insert(id) }
-        }
+        if engine.pausedBundleIDs.remove(id) == nil { engine.pausedBundleIDs.insert(id) }
     }
 
-    @objc func toggleEnabled() { dc.sync { self.dc.enabled.toggle() } }
-    @objc func forget() { dc.sync { self.dc.forgetPositions() } }
+    @objc func toggleEnabled() { engine.enabled.toggle() }
+    @objc func forget() { engine.forgetPositions() }
 
     @objc func toggleLogin() {
         do {
@@ -461,7 +568,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 }
 
-setvbuf(stdout, nil, _IONBF, 0)
+if CommandLine.arguments.contains("--engine") { runEngine() }
+
 let app = NSApplication.shared
 let delegate = AppDelegate()
 app.delegate = delegate

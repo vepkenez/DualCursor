@@ -24,6 +24,9 @@ way, see [INSTALL.md](INSTALL.md) for the one-time "Open Anyway" step and the tw
   new device's saved position.
 - Real movement and button presses win over mere touch-surface contact, so a palm resting on
   the trackpad doesn't take the cursor while you use the mouse.
+- All of this runs in a small helper process that the menu-bar app starts. While a game is in
+  front, macOS throttles menu-bar apps, which delayed the cursor by up to 60 ms; the helper isn't
+  affected.
 
 It needs **Input Monitoring** (to read HID input) and **Accessibility** (for the event tap).
 All of the code is in [`Sources/main.swift`](Sources/main.swift). Installing a shared copy:
@@ -63,8 +66,10 @@ nudging it, so the result is a lot like a real Ouija board.
 ./package.sh    # universal build + dist/DualCursor-<version>.dmg to share
 ```
 
-Both sign ad-hoc. That means each rebuild looks like a new app to macOS, so you'll need to
-re-grant the two permissions, and shared copies need "Open Anyway" once (see
+`build.sh` signs with a self-signed code-signing certificate named "DualCursor Local Signing" if
+your keychain has one, and macOS then keeps the two permissions across rebuilds. Otherwise, and
+always for `package.sh`, signing is ad-hoc: each build looks like a new app to macOS, so you'll
+need to re-grant the two permissions. Shared copies need "Open Anyway" once (see
 [INSTALL.md](INSTALL.md)).
 
 After publishing a new release, update `version` and `sha256` in
@@ -73,6 +78,7 @@ Don't replace the DMG on an existing release: each rebuild changes its checksum,
 `brew install` until the cask is updated. Release a new version instead.
 
 Debug output: run `/Applications/DualCursor.app/Contents/MacOS/DualCursor --log` from a terminal.
+It includes how late mouse input arrives (median/99th percentile/worst, in ms).
 
 ## License
 
